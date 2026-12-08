@@ -1,5 +1,15 @@
 import { router, navigateTo } from "./router.js?v=2.0.2";
 import { PRODUCTS } from "./products-data.js?v=2.0.2";
+import {
+  parsePrice,
+  calculateCartTotals,
+  parseAdminPriceInput,
+  validateRegistration,
+  isAdminSessionValid,
+  verifyAdminCode,
+  calculateOrderStats,
+  formatDescription,
+} from "./shop-logic.js";
 
 const SUPABASE_URL = "https://rmjtrveqslcklvprikfo.supabase.co";
 const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJtanRydmVxc2xja2x2cHJpa2ZvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzgzMTY2NjQsImV4cCI6MjA5Mzg5MjY2NH0.7JKU0NgvTTw7pSAQ35GsT6Ka_UNUnN4xoc2aO0awpxU";
@@ -18,12 +28,12 @@ try {
 
 // Provjera da li je Admin sesija trenutno aktivna
 window.isAdminMode = function() {
-  const isAdmin = sessionStorage.getItem("isAdmin") === "true";
-  const expiry = parseInt(sessionStorage.getItem("adminExpiry") || "0");
-  if (isAdmin && Date.now() < expiry) {
+  const isAdmin = sessionStorage.getItem("isAdmin");
+  const expiry = sessionStorage.getItem("adminExpiry");
+  if (isAdminSessionValid(isAdmin, expiry)) {
     return true;
   }
-  if (isAdmin) {
+  if (isAdmin === "true") {
     sessionStorage.removeItem("isAdmin");
     sessionStorage.removeItem("adminExpiry");
   }
@@ -400,10 +410,10 @@ function initAdminPriceModal() {
       e.preventDefault();
       if (!currentEditingProductTitle) return;
 
-      const rawVal = (inputEl?.value || "").trim().replace(",", ".");
-      const numMatch = rawVal.match(/\d+(\.\d+)?/);
-
-      if (!numMatch || isNaN(parseFloat(numMatch[0])) || parseFloat(numMatch[0]) <= 0) {
+      let formattedPrice;
+      try {
+        formattedPrice = parseAdminPriceInput(inputEl?.value || "");
+      } catch {
         if (alertEl) {
           alertEl.className = "auth-alert--error";
           alertEl.textContent = "Molimo unesite ispravnu novu cijenu (npr. 35 ili 35.00).";
@@ -411,9 +421,6 @@ function initAdminPriceModal() {
         }
         return;
       }
-
-      const numericPrice = parseFloat(numMatch[0]);
-      const formattedPrice = `${numericPrice.toFixed(2)} KM`;
 
       if (alertEl) alertEl.style.display = "none";
       if (confirmBtn) {
@@ -651,14 +658,15 @@ window.initLoginForm = function() {
   verifyBtn.onclick = () => {
     const entered = codeInput.value.trim();
     const stored = JSON.parse(sessionStorage.getItem("admin_2fa") || "{}");
+    const check = verifyAdminCode(entered, stored);
 
-    if (!stored.code || Date.now() > stored.expiry) {
+    if (!check.ok && check.reason === "expired") {
       status.style.color = "red";
       status.textContent = "Code expired. Please resend.";
       return;
     }
 
-    if (entered === stored.code) {
+    if (check.ok) {
       sessionStorage.setItem("isAdmin", "true");
       sessionStorage.setItem("adminExpiry", (Date.now() + 2 * 60 * 60 * 1000).toString());
       sessionStorage.removeItem("admin_2fa");
@@ -702,18 +710,14 @@ window.initAdminPanel = function() {
     }
 
     const orders = (rawOrders || []).filter(o => o.id !== "SYS_PRICE_CONFIG" && o.status !== "SYS_CONFIG");
+    const orderStats = calculateOrderStats(rawOrders);
     
     // Update Stats - Target only div.h1 inside the stats cards
     const stats = document.querySelectorAll(".card div.h1"); 
     if (stats.length >= 3) {
-      stats[0].textContent = orders.length; // Ukupno Narudžbi
-      stats[1].textContent = orders.filter(o => o.status === "Nova").length; // Nove Narudžbe
-      
-      // Revenue only from "Završena" orders
-      const revenue = orders
-        .filter(o => o.status === "Završena")
-        .reduce((sum, o) => sum + parseFloat(o.total), 0);
-      stats[2].textContent = `${revenue.toFixed(2)} KM`;
+      stats[0].textContent = orderStats.totalOrders;
+      stats[1].textContent = orderStats.newOrders;
+      stats[2].textContent = `${orderStats.revenue.toFixed(2)} KM`;
     }
 
     if (orders.length === 0) {
@@ -881,13 +885,8 @@ function updateCartUI() {
     return;
   }
 
-  let subtotalKM = 0;
+  const totals = calculateCartTotals(cart);
   cartItemsEl.innerHTML = cart.map((item, index) => {
-    // Parse price string "25.00 KM" -> 25.0
-    const priceMatch = item.price.match(/[\d.]+/);
-    const priceNum = priceMatch ? parseFloat(priceMatch[0]) : 0;
-    subtotalKM += priceNum * item.qty;
-
     return `
       <div class="cart-item">
         <img src="${item.img}" alt="${item.name}" class="cart-item__img">
@@ -905,12 +904,9 @@ function updateCartUI() {
     `;
   }).join("");
 
-  const shippingKM = cart.length === 0 ? 0 : 11.00;
-  const totalKM = subtotalKM + shippingKM;
-
-  cartSubtotalEl.textContent = `${subtotalKM.toFixed(2)} KM`;
-  cartShippingEl.textContent = `${shippingKM.toFixed(2)} KM`;
-  cartTotalEl.textContent = `${totalKM.toFixed(2)} KM`;
+  cartSubtotalEl.textContent = `${totals.subtotal.toFixed(2)} KM`;
+  cartShippingEl.textContent = `${totals.shipping.toFixed(2)} KM`;
+  cartTotalEl.textContent = `${totals.total.toFixed(2)} KM`;
 }
 
 window.showToast = function(message) {
@@ -1072,10 +1068,11 @@ window.initCheckout = function() {
     return;
   }
 
-  let subtotal = 0;
+  const checkoutTotals = calculateCartTotals(cart);
+  const subtotal = checkoutTotals.subtotal;
+  const shipping = checkoutTotals.shipping;
   itemsEl.innerHTML = cart.map(item => {
-    const priceNum = parseFloat(item.price.match(/[\d.]+/)[0]);
-    subtotal += priceNum * item.qty;
+    const priceNum = parsePrice(item.price);
     return `
       <div style="display: flex; justify-content: space-between; margin-bottom: 12px; font-size: 0.95rem;">
         <span>${item.name} x ${item.qty}</span>
@@ -1084,10 +1081,9 @@ window.initCheckout = function() {
     `;
   }).join("");
 
-  const shipping = 11.00;
   if (shippingEl) shippingEl.textContent = `${shipping.toFixed(2)} KM`;
   subtotalEl.textContent = `${subtotal.toFixed(2)} KM`;
-  totalEl.textContent = `${(subtotal + shipping).toFixed(2)} KM`;
+  totalEl.textContent = `${checkoutTotals.total.toFixed(2)} KM`;
 
   // Checkbox za čuvanje podataka (samo za prijavljene korisnike)
   const saveWrap = document.getElementById("checkout-save-info-wrap");
@@ -1397,7 +1393,7 @@ function initProductModal() {
       priceEl.textContent = price;
     }
 
-    descEl.innerHTML = formatDesc(desc);
+    descEl.innerHTML = formatDescription(desc);
 
     imgEl.src = img;
     imgEl.alt = title;
@@ -1708,18 +1704,9 @@ window.initAuthPage = function() {
     const confirmPassword = document.getElementById("reg-confirm-password")?.value;
     const submitBtn = document.getElementById("reg-submit-btn");
 
-    if (!firstName || !lastName || !email || !password || !confirmPassword) {
-      showAlert("Molimo popunite sva obavezna polja.");
-      return;
-    }
-
-    if (password.length < 6) {
-      showAlert("Lozinka mora sadržavati najmanje 6 znakova.");
-      return;
-    }
-
-    if (password !== confirmPassword) {
-      showAlert("Lozinke se ne podudaraju. Molimo provjerite unos.");
+    const regCheck = validateRegistration({ firstName, lastName, email, password, confirmPassword });
+    if (!regCheck.valid) {
+      showAlert(regCheck.error);
       return;
     }
 
